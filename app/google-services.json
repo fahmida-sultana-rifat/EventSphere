@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "794084923535",
+    "project_id": "eventsphere-ca41a",
+    "storage_bucket": "eventsphere-ca41a.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:794084923535:android:5360b7691fdf89acd7f8fa",
+        "android_client_info": {
+          "package_name": "com.example.eventsphere"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCBvrgYNXvoXwD8rLgAca14SA82jB88I88"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

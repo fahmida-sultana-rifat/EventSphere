@@ -1,0 +1,325 @@
+rules_version = '2';
+
+// EventSphere Firestore security rules.
+//
+// The app's screens, RoleGuard and ViewModels keep each role in its own portal, but a
+// modified client could skip all of that. These rules are where the three roles are
+// actually enforced:
+//
+//   Student       : has students/{uid}
+//   Organizer     : users/{uid}.role == "organizer"
+//   Teacher/Admin : users/{uid}.role == "admin_teacher" (or the legacy "teacher" /
+//                   "admin", as in UserRole.TEACHER_ADMIN.legacyValues). ONE role.
+//
+// An account has exactly one role: a student profile can't be created for an account
+// with a users document, or the other way round. Teacher/Admin accounts are issued by
+// the university (created in the console), never by the app.
+//
+// Each rule is written against the reads and writes the app actually makes; see the
+// repository named in each section. Anything not allowed here is denied.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Roles ----------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function studentPath(uid) {
+      return /databases/$(database)/documents/students/$(uid);
+    }
+
+    function staffRole() {
+      return get(userPath(me())).data.get('role', '').trim().lower();
+    }
+
+    function isStudent() {
+      return signedIn() && exists(studentPath(me()));
+    }
+
+    function isOrganizer() {
+      return signedIn() && exists(userPath(me())) && staffRole() == 'organizer';
+    }
+
+    function isTeacherAdmin() {
+      return signedIn() && exists(userPath(me()))
+        && staffRole() in ['admin_teacher', 'teacher', 'admin'];
+    }
+
+    // ---------- Helpers ----------
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function unchanged(field) {
+      return request.resource.data.get(field, null) == resource.data.get(field, null);
+    }
+
+    function eventData(eventId) {
+      return get(/databases/$(database)/documents/events/$(eventId)).data;
+    }
+
+    function ownsEvent(eventId) {
+      return eventData(eventId).get('organizerId', '') == me();
+    }
+
+    // The same rule as EventApproval.of: `approvalStatus`, else the legacy `status`,
+    // else (an event older than the approval workflow) approved.
+    function approvalOf(data) {
+      let approval = data.get('approvalStatus', '').trim().lower();
+      let legacy = data.get('status', '').trim().lower();
+      return approval != '' ? approval : (legacy != '' ? legacy : 'approved');
+    }
+
+    function visibleToStudents(eventId) {
+      return approvalOf(eventData(eventId)) == 'approved';
+    }
+
+    // ---------- students (FirestoreManager) ----------
+
+    match /students/{studentId} {
+      // Own profile (login role check, profile, theme, saved events). Teacher/Admin
+      // reads them for Reports counts.
+      allow get: if signedIn() && (me() == studentId || isTeacherAdmin());
+      allow list: if isTeacherAdmin();
+
+      // Student registration. The role is fixed, and a staff account can't also
+      // become a student.
+      allow create: if signedIn() && me() == studentId
+        && request.resource.data.uid == studentId
+        && request.resource.data.role == 'student'
+        && !exists(userPath(studentId));
+
+      // Profile edits, theme, last login and bookmarks; never the role or identity.
+      allow update: if signedIn() && me() == studentId
+        && changedOnly(['fullName', 'university', 'themePreference', 'lastLoginAt', 'savedEventIds']);
+    }
+
+    // ---------- universityIds (FirestoreManager) ----------
+
+    match /universityIds/{key} {
+      // The duplicate-ID check runs before the student has signed in, and the
+      // document holds nothing but the claimed ID and its owner.
+      allow get: if true;
+      // Claimed once, by the student who owns it; never taken over.
+      allow create: if isStudent()
+        && request.resource.data.uid == me()
+        && request.resource.data.keys().hasOnly(['uid', 'universityId']);
+    }
+
+    // ---------- users: Organizer and Teacher/Admin accounts ----------
+
+    match /users/{userId} {
+      // Own document (role checks, organizer profile). Teacher/Admin reads organizers
+      // (Manage Organizers, requester names) and counts accounts for Reports.
+      allow get: if signedIn() && (me() == userId || isTeacherAdmin());
+      allow list: if isTeacherAdmin();
+
+      // Organizer registration (OrganizerRepository.createOrganizerProfile). The app
+      // can only ever create an organizer, and without a club: clubs are assigned by a
+      // Teacher/Admin. Teacher/Admin accounts are never created from the app.
+      allow create: if signedIn() && me() == userId
+        && request.resource.data.role == 'organizer'
+        && request.resource.data.get('clubId', '') == ''
+        && !('clubName' in request.resource.data)
+        && !exists(studentPath(userId));
+
+      // Club assignment, rename and removal by a Teacher/Admin (TeacherRepository),
+      // only on organizer accounts and only the club fields.
+      allow update: if isTeacherAdmin()
+        && resource.data.get('role', '') == 'organizer'
+        && changedOnly(['clubId', 'clubName']);
+    }
+
+    // ---------- club_members: an organizer's club ----------
+
+    match /club_members/{memberId} {
+      allow get: if signedIn() && (me() == memberId || isTeacherAdmin());
+      allow list: if isTeacherAdmin();
+
+      // Written with users/{uid} in the organizer-registration batch, unassigned.
+      allow create: if (signedIn() && me() == memberId
+          && request.resource.data.userId == memberId
+          && request.resource.data.role == 'organizer'
+          && request.resource.data.get('clubId', '') == ''
+          && !('clubName' in request.resource.data)
+          && getAfter(userPath(memberId)).data.get('role', '') == 'organizer')
+        || (isTeacherAdmin() && request.resource.data.get('role', '') == 'organizer');
+
+      // Assignment (a merge) and club rename/removal by a Teacher/Admin.
+      allow update: if isTeacherAdmin()
+        && request.resource.data.get('role', '') == 'organizer'
+        && changedOnly(['userId', 'clubId', 'clubName', 'role']);
+    }
+
+    // ---------- clubs (TeacherRepository) ----------
+
+    match /clubs/{clubId} {
+      allow read: if isTeacherAdmin();
+      allow create: if isTeacherAdmin() && request.resource.data.get('createdBy', '') == me();
+      allow update, delete: if isTeacherAdmin();
+    }
+
+    // ---------- events ----------
+
+    match /events/{eventId} {
+      // Any signed-in account. The Student listings are unfiltered queries that apply
+      // the approval rule in the app (events older than the workflow have no status
+      // field to filter on), and rules can't filter a query's results.
+      allow read: if signedIn();
+
+      // An organizer creates their own events, always pending, stamped with their
+      // own club (as OrganizerRepository.createEvent reads it from their profile).
+      allow create: if isOrganizer()
+        && request.resource.data.organizerId == me()
+        && request.resource.data.eventId == eventId
+        && request.resource.data.approvalStatus == 'pending'
+        && !request.resource.data.keys().hasAny(['status', 'reviewedBy', 'reviewedAt'])
+        && request.resource.data.get('clubId', '') in [
+             get(userPath(me())).data.get('clubId', ''),
+             exists(/databases/$(database)/documents/club_members/$(me()))
+               ? get(/databases/$(database)/documents/club_members/$(me())).data.get('clubId', '')
+               : ''
+           ];
+
+      // An organizer edits their own events (details, banner, post-event media). They
+      // can send an event back to "pending" but never approve it, and can't move it to
+      // another organizer or club.
+      allow update: if isOrganizer()
+        && resource.data.get('organizerId', '') == me()
+        && unchanged('organizerId')
+        && unchanged('clubId')
+        && unchanged('clubName')
+        && unchanged('teacherCode')
+        && unchanged('status')
+        && (unchanged('approvalStatus') || request.resource.data.get('approvalStatus', '') == 'pending')
+        && request.resource.data.get('reviewedBy', null) in [null, resource.data.get('reviewedBy', null)]
+        && request.resource.data.get('reviewedAt', null) in [null, resource.data.get('reviewedAt', null)];
+
+      // Approval, club renames, removal: Teacher/Admin only.
+      allow update, delete: if isTeacherAdmin();
+
+      // ---------- events/{eventId}/comments ----------
+
+      match /comments/{commentId} {
+        allow read: if signedIn();
+
+        // Students post as themselves, on events they can see.
+        allow create: if isStudent()
+          && request.resource.data.authorUid == me()
+          && request.resource.data.commentId == commentId
+          && !('removalStatus' in request.resource.data)
+          && visibleToStudents(eventId);
+
+        // The event's organizer marks a removal request as pending; a Teacher/Admin
+        // records the outcome. Nothing else about a comment changes.
+        allow update: if changedOnly(['removalStatus'])
+          && ((isOrganizer() && ownsEvent(eventId) && request.resource.data.removalStatus == 'pending')
+              || isTeacherAdmin());
+
+        // Removal is approved by a Teacher/Admin.
+        allow delete: if isTeacherAdmin();
+      }
+    }
+
+    // ---------- registrations (FirestoreManager / OrganizerRepository) ----------
+
+    match /registrations/{registrationId} {
+      // A student checks their own registration by ID ("{uid}_{eventId}"), which may
+      // not exist yet. Organizers list registrations to take attendance and count them.
+      allow get: if (signedIn() && registrationId.matches('^' + me() + '_.+$'))
+        || isOrganizer() || isTeacherAdmin();
+      allow list: if isOrganizer() || isTeacherAdmin();
+
+      // A student registers themselves, once, for an event they can see.
+      allow create: if isStudent()
+        && registrationId == me() + '_' + request.resource.data.eventId
+        && request.resource.data.studentUid == me()
+        && request.resource.data.studentId == me()
+        && request.resource.data.status == 'registered'
+        && visibleToStudents(request.resource.data.eventId);
+    }
+
+    // ---------- attendance and certificates (OrganizerRepository) ----------
+
+    match /attendance/{attendanceId} {
+      allow read: if isOrganizer() || isTeacherAdmin();
+      // Marked by the organizer of that event, one document per event and student.
+      allow create, update: if isOrganizer()
+        && attendanceId == request.resource.data.eventId + '_' + request.resource.data.studentId
+        && request.resource.data.markedBy == me()
+        && request.resource.data.status in ['present', 'late', 'absent']
+        && ownsEvent(request.resource.data.eventId);
+    }
+
+    match /certificates/{certificateId} {
+      allow read: if isOrganizer() || isTeacherAdmin();
+      // Issued by the organizer of that event, one per event and student.
+      allow create, update: if isOrganizer()
+        && certificateId == request.resource.data.eventId + '_' + request.resource.data.studentId
+        && request.resource.data.issuedBy == me()
+        && ownsEvent(request.resource.data.eventId);
+    }
+
+    // ---------- reviews ----------
+
+    match /reviews/{reviewId} {
+      // Shown on the event page to students and in the Organizer Reviews tab.
+      allow read: if signedIn();
+
+      // A student rates an event they registered for (FirestoreManager.saveReview). The
+      // ID "{uid}_{eventId}" is their registration's ID too, which proves they
+      // registered, and keeps one review per student per event; they can edit it later.
+      allow create, update: if isStudent()
+        && reviewId == me() + '_' + request.resource.data.eventId
+        && request.resource.data.studentUid == me()
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1 && request.resource.data.rating <= 5
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() <= 500
+        && request.resource.data.keys().hasOnly(['reviewId', 'eventId', 'studentUid', 'studentName',
+                                                'rating', 'comment', 'createdAt', 'updatedAt'])
+        && exists(/databases/$(database)/documents/registrations/$(reviewId));
+    }
+
+    // ---------- comment_removal_requests ----------
+
+    match /comment_removal_requests/{requestId} {
+      // An organizer reads their own requests (queried by organizerId); a
+      // Teacher/Admin reviews them all.
+      allow read: if isTeacherAdmin()
+        || (isOrganizer() && resource.data.get('organizerId', '') == me());
+
+      // Filed by the organizer of the comment's event, pending, one per comment.
+      allow create: if isOrganizer()
+        && request.resource.data.organizerId == me()
+        && requestId == request.resource.data.eventId + '_' + request.resource.data.commentId
+        && request.resource.data.status == 'pending'
+        && ownsEvent(request.resource.data.eventId);
+
+      // The organizer may file the same request again; a Teacher/Admin approves or
+      // rejects it.
+      allow update: if (isOrganizer()
+          && resource.data.get('organizerId', '') == me()
+          && request.resource.data.organizerId == me()
+          && requestId == request.resource.data.eventId + '_' + request.resource.data.commentId
+          && request.resource.data.status == 'pending'
+          && ownsEvent(request.resource.data.eventId))
+        || (isTeacherAdmin()
+          && changedOnly(['status', 'reviewedBy', 'reviewedAt'])
+          && request.resource.data.status in ['approved', 'rejected']
+          && request.resource.data.reviewedBy == me());
+    }
+  }
+}
