@@ -1,6 +1,6 @@
 # EventSphere
 
-EventSphere is a centralized campus event management application for students, organizers, and teachers. It connects event discovery, registration, approval, attendance tracking, certificates, reviews, and post-event media in one role-based Android experience.
+EventSphere is a collaborative campus event management application developed for students, organizers, and teachers. It connects event discovery, registration, approval, attendance tracking, certificates, reviews, and post-event media in one role-based Android experience.
 
 ## Highlights
 
@@ -80,6 +80,10 @@ For a release build:
 ```bash
 ./gradlew assembleRelease
 ```
+
+## Collaboration
+
+This project was developed collaboratively by a team of developers. Contributions are coordinated through GitHub issues and pull requests.
 
 ## Contributing
 
